@@ -1,0 +1,1126 @@
+---
+title: "Group 8, R Gang - Final Project Report"
+author: "Michael Camacho, Kenny Ea, Christine Kim, Skyles Kauv, Tianna Huang, Aaron Hernandez-Sledge"
+date: "2025-06-06"
+output:
+  pdf_document:
+    toc: yes
+    toc_depth: 3
+  html_document:
+    toc: yes
+    toc_depth: 3
+---
+
+```{r load_data, include=FALSE}
+#install.packages("tidyverse")
+#install.packages("dplyr")
+#install.packages("nycflights13")
+#install.packages("randomForest")
+
+library(tidyverse)
+library(dplyr)
+library(nycflights13)
+library(gridExtra)
+```
+
+***
+# **Datasets**
+We used all the datasets in the `nycflights13` library for our analysis. Specifically, the `dep_delay`, `carrier`, `manufacturer`, `model`, `visib`, and similar variables were the most important for answering our questions. We also cleaned the datasets of any missing values to ensure all the data we have can be used in our analysis. We joined different datasets in order to gather all the data for features that are required for our questions. For example, for our final model we merged the `flights` and `planes` datasets by the `tailnum` variable so we could inspect the influence of the `model` variable.
+
+# **Questions To Answer**
+
+* **Main Question:** Can we predict how long of a delay a flight may have? Is the length of the delay more dependent on the airline, where the flight is going/coming from, or the weather conditions?
+* **Question 1:** Do some airlines have more delays than others?
+* **Question 2:** Does the average arrival delay for each manufacturer vary by airline?
+* **Question 3:** Which months have higher arrival delay times and are these months during the holiday season or summer?
+* **Question 4:** How do the proportion of early, on time, or late flights vary by airline, airport, and weather conditions?
+* **Question 5:** Do certain aircraft models have significantly better on-time performance?
+* **Question 6:** Do older planes have more delays?
+
+***
+# **Main Question**
+The main question we wanted to answer was if we can predict how long of an arrival delay a flight may have? More specifically we wanted to investigate whether the length of the delay is more dependent on the airline, where the flight is going or coming from, or the weather conditions that day. In order to answer this question we started by joining the `flights`, `planes`, and `weather` data sets by various key features such as `tailnum`. We used multiple-linear regression for our model. We also applied forward selection to determine what three predictors were the most significant. We determined which new feature to add at every iteration by choosing the variable that led to the most improvement in the adjusted $R^2$ value.
+
+# **Question 1**
+
+**Do some airlines have more delays than others?**
+
+In order to answer this question we investigated the `arr_delay` and `carrier` variables of each flight from the `flights` dataset. Originally we wanted to conduct ANOVA across the 16 different carriers, but realized that a Chi-Squared Test of Independence was more suitable as with such a test we would be able to compare the proportions of delayed and not delayed flights. In order to do so we needed to check the conditions of this parametric test which include: independence of observations within and across groups (which we assume is true) and all the expected counts are at least five. Such a test is only informational meaning we were only be able to see whether or not there was a difference present in the proportions. However, we decided that this was enough for our analysis as we simply wanted to identify if this variable is significant and has a possibility of being present in our final model as one of the stronger predictors.
+
+For our analysis we classified flights as delayed if the arrival delay was greater than zero. The plot below shows these proportions for each airline.
+
+## **Supporting EDA**
+
+```{r question1_plot1, echo=FALSE}
+#knitr::include_graphics("plots/Question_1_prop_barplot.png")
+
+cleaned_flights <- na.omit(flights)
+
+cleaned_flights <- cleaned_flights |>
+  mutate(is_delayed = ifelse(arr_delay > 0, "Delayed", "Not Delayed"))
+
+# contingency table
+delay_table <- table(cleaned_flights$carrier, cleaned_flights$is_delayed)
+
+# Bar chart of delayed vs. not delayed proportions across the different airlines
+delayed_prop <- as.data.frame.matrix(delay_table)
+
+delayed_prop$Total <- delayed_prop$Delayed + delayed_prop$`Not Delayed`
+delayed_prop$Prop_Delayed <- delayed_prop$Delayed / delayed_prop$Total
+delayed_prop$Prop_NotDelayed <- delayed_prop$`Not Delayed` / delayed_prop$Total
+
+delayed_prop$Airline <- rownames(delayed_prop)
+
+delayed_prop_long <- pivot_longer(delayed_prop, 
+                        cols = c(Prop_Delayed, Prop_NotDelayed), 
+                        names_to = "Status", 
+                        values_to = "Proportion")
+prop_plot <- ggplot(delayed_prop_long, aes(x = Airline, y = Proportion, fill = Status)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Proportion of Delayed vs Not Delayed Flights by Airline",
+       x = "Airline", y = "Proportion") +
+  scale_fill_manual(values = c("Prop_Delayed" = "#00BA38", "Prop_NotDelayed" = "#619CFF"))
+prop_plot
+```
+
+Before performing the analysis we checked the conditions as follows:
+
+```{r question1_plot2, echo=FALSE}
+#knitr::include_graphics("plots/Question_1_expected_freq.png")
+
+# expected counts
+chi_sqr <- chisq.test(delay_table)
+expected_freq <- chi_sqr$expected
+
+cat("Expected Counts table:\n")
+
+cat("   ", colnames(expected_freq)[1], " ", colnames(expected_freq)[2], "\n")
+
+for (i in 1:nrow(expected_freq)) {
+  cat(rownames(expected_freq)[i], " ")
+  cat(expected_freq[i, 1], "", expected_freq[i, 2], "\n")
+}
+```
+
+All expected frequencies are at least five so this condition is satisfied.
+
+```{r chi_sqr_test}
+p_val <- chi_sqr$p.value
+
+if (p_val < 0.05) {
+  print("Using a significance level of 0.05, we reject the null hypothesis.")
+}else {
+  print("Using a significance level of 0.05, we fail to reject the null hypothesis.")
+}
+```
+
+Our analysis showed that we reject the null at a significance level of 0.05. In other words, the proportion of delays is dependent upon the airline meaning the airline variable may be a significant predictor for delays in our model and we may expect to see this variable in our top three predictors.
+
+# **Question 2**
+
+**Does the average arrival delay for each manufacturer vary by airline?**
+
+## **Supporting EDA**
+
+```{r,  echo=FALSE, warning=FALSE}
+flights_planes <- left_join(cleaned_flights, planes, by = "tailnum")
+
+#removing the rows with missing values in arrival delay or manufacturer
+flights_cleaned <- flights_planes %>%
+  filter(!is.na(arr_delay), !is.na(manufacturer))
+
+#removing extreme outliers in arrival delays and flights where the delay is more than 3 standard deviations from the mean
+delay_mean <- mean(flights_cleaned$arr_delay, na.rm = TRUE)
+delay_sd <- sd(flights_cleaned$arr_delay, na.rm = TRUE)
+
+flights_cleaned <- flights_cleaned %>%
+  filter(arr_delay > (delay_mean - 3 * delay_sd) & arr_delay < (delay_mean + 3 * delay_sd))
+
+avg_delay <- flights_cleaned %>%
+  group_by(carrier, manufacturer) %>%
+  summarize(
+    avg_arrival_delay = mean(arr_delay, na.rm = TRUE),
+    flight_count = n()
+  )
+
+avg_delay <- avg_delay %>%
+  filter(flight_count > 20)
+
+print(avg_delay)
+
+
+avg_delay %>% filter(avg_arrival_delay == min(avg_arrival_delay))
+avg_delay %>% filter(avg_arrival_delay == max(avg_arrival_delay))
+
+anova_test <- aov(arr_delay ~ carrier + manufacturer, data = flights_cleaned)
+summary(anova_test)
+
+ggplot(avg_delay, aes(x = manufacturer, y = avg_arrival_delay, fill = carrier)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  coord_flip() +  
+  labs(
+    title = "Average Arrival Delay by Manufacturer and Airline",
+    x = "Manufacturer",
+    y = "Average Arrival Delay (Minutes)"
+  ) +
+  theme_minimal()
+
+ggplot(flights_cleaned, aes(x = arr_delay)) +
+  geom_histogram(bins = 50, fill = "skyblue", color = "black") +
+  labs(
+    title = "Distribution of Arrival Delays",
+    x = "Arrival Delay (Minutes)",
+    y = "Number of Flights"
+  ) +
+  theme_minimal()
+```
+
+To investigate this question, I merged the 'flights' dataset with the 'planes' dataset using the 'tailnum' identifier to incorporate manufacturer information. I then cleaned the data by removing rows with missing values in 'arr_delay' and 'manufacturer', and filtered out extreme outliers defined as delays beyond three standard deviations from the mean. I grouped the data by carrier and manufacturer to calculate the average arrival delay for each combination and filtered out groups with fewer than 20 flights to ensure reliability.
+
+As part of my EDA, I created a bar plot showing the average arrival delay by aircraft manufacturer, colored by carrier, to visualize which airlines experience longer or shorter delays with particular manufacturers. This visualization revealed that certain combinations, such as Augusta SPA with American Airlines, exhibited consistently higher delays, while manufacturers like American Aircraft Inc showed early arrivals. I also plotted a histogram of all arrival delays to understand the overall distribution, which indicated that most flights cluster around on-time arrivals, with a long tail towards longer delays.
+
+To analyze the impact of carrier and manufacturer on arrival delays, I conducted a two-way ANOVA. This model allowed me to test whether the average arrival delays differ significantly across carriers and manufacturers, accounting for each factor’s main effect. The results showed that both carrier and manufacturer have highly significant effects on arrival delays, with p-values less than 0.001. The F-value for carrier (376.96) was substantially larger than for manufacturer (22.02), indicating that airlines have a stronger influence on arrival delays than aircraft manufacturers, although both effects are statistically significant. Overall, the analysis suggests that both the airline operating the flight and the aircraft manufacturer contribute to differences in arrival delays, with some combinations producing consistently better or worse performance than others. Ultimately, this highlights the importance of considering both factors when evaluating or predicting flight delays.
+
+
+```{r,  echo=FALSE}
+flights_planes <- left_join(cleaned_flights, planes, by = "tailnum")
+
+flights_cleaned <- flights_planes %>%
+  filter(!is.na(arr_delay), !is.na(manufacturer))
+
+mean_delay <- mean(flights_cleaned$arr_delay, na.rm = TRUE)
+sd_delay <- sd(flights_cleaned$arr_delay, na.rm = TRUE)
+
+flights_cleaned <- flights_cleaned %>%
+  filter(arr_delay > (mean_delay - 3 * sd_delay),
+         arr_delay < (mean_delay + 3 * sd_delay))
+
+anova_test_interaction <- aov(arr_delay ~ carrier * manufacturer, data = flights_cleaned)
+
+summary(anova_test_interaction)
+```
+
+After conducting the initial two-way ANOVA to assess the individual effects of carrier and manufacturer on arrival delays, I decided to extend the analysis to include the interaction term between carrier and manufacturer. This interaction term would then allow me to test whether the effect of an aircraft’s manufacturer on arrival delays depends on the specific airline operating the flight—in other words, whether certain airlines experience more or less delay with specific aircraft manufacturers compared to others. To implement this, I first joined the cleaned 'flights' and 'planes' datasets, removed rows with missing values in 'arr_delay' and 'manufacturer', and filtered out extreme outliers using the three-standard-deviation rule to focus on typical flight operations. I then fit a two-way ANOVA model with an interaction term: 'arr_delay ~ carrier * manufacturer'.
+
+The results showed that not only were the main effects of carrier and manufacturer highly significant (p < 0.001), but also their interaction effect was statistically significant (F = 10.23, p < 0.001). This indicates that the relationship between aircraft manufacturer and arrival delays varies across airlines, meaning that certain airlines might consistently experience more (or less) delay with specific manufacturers than others. For example, one carrier might have well-trained maintenance crews or different operational procedures for certain aircraft types, leading to fewer delays, while another carrier might experience systematic issues with the same manufacturer’s planes. The significant interaction term showed the importance of considering these factors together. This means that airlines and manufacturers can affect each other’s delays, either making them better or worse. So, when trying to predict arrival delays, it’s important to consider not just the airline or the manufacturer on their own, but also how they work together in practice.
+
+
+
+```{r,  echo=FALSE}
+flights_cleaned$carrier_manufacturer <- interaction(flights_cleaned$carrier, flights_cleaned$manufacturer)
+
+anova_combined <- aov(arr_delay ~ carrier_manufacturer, data = flights_cleaned)
+tukey_interaction <- TukeyHSD(anova_combined)
+
+significant_interaction <- as.data.frame(tukey_interaction$carrier_manufacturer) %>%
+  filter(`p adj` < 0.05) %>%
+  mutate(abs_diff = abs(diff)) %>%
+  arrange(desc(abs_diff))
+
+head(significant_interaction)
+```
+
+
+
+```{r,  echo=FALSE}
+significant_interaction <- as.data.frame(tukey_interaction$carrier_manufacturer)
+
+significant_interaction$pair <- rownames(significant_interaction)
+
+significant_interaction$GroupA <- sub("-.*", "", significant_interaction$pair)
+significant_interaction$GroupB <- sub(".*-", "", significant_interaction$pair)
+
+significant_interaction$manufacturerA <- sub(".*\\.", "", significant_interaction$GroupA)
+significant_interaction$manufacturerB <- sub(".*\\.", "", significant_interaction$GroupB)
+
+all_manufacturers <- c(significant_interaction$manufacturerA,
+                       significant_interaction$manufacturerB)
+
+manufacturer_counts <- as.data.frame(table(all_manufacturers))
+colnames(manufacturer_counts) <- c("Manufacturer", "Count")
+
+#plotting manufacturers with significant delays
+
+ggplot(manufacturer_counts, aes(x = reorder(Manufacturer, -Count),
+                                y = Count,
+                                fill = Manufacturer)) +
+  geom_col() +
+  labs(
+    title = "Top Manufacturers with Significant Delays",
+    x = "Manufacturer",
+    y = "Significant Differences Count"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none", 
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+
+To better understand the differences in arrival delays across combinations of carriers and manufacturers, I extended my analysis by creating an interaction variable that combines both factors using the interaction() function. This allowed me to test for significant differences in arrival delays between all possible carrier-manufacturer pairs. I then performed a one-way ANOVA using this combined factor, followed by a Tukey HSD post-hoc test to identify which specific pairs showed significant differences in mean arrival delay. 
+
+To focus on the most meaningful results, I filtered the Tukey HSD output to include only those pairs with adjusted p-values below 0.05, which indicates statistically significant differences. I also calculated the absolute differences in mean delay to rank the most impactful combinations. Next, I extracted manufacturer information from both groups in each pair and counted how often each manufacturer appeared in significant comparisons. 
+
+The bar chart displays these counts, highlighting the manufacturers that contributed most to significant differences in arrival delays. This visualization shows that manufacturers like Airbus, Boeing, and Bombardier frequently appear in significant pairwise differences, suggesting that they play a prominent role in arrival delay variability across different carriers. Overall, this analysis demonstrates that manufacturers can strongly influence arrival delays depending on which carrier operates their aircraft, adding onto the importance of considering both factors, especially their interaction, when studying flight performance.
+
+
+# **Question 3**
+
+**Which months have higher arrival delay times and are these months during the holiday season or summer?**
+
+## **Supporting EDA**
+
+The data set that we will use to answer this question is the `flights` data set. It contains the `months` and `arrival delay` variable which will be the two columns which we will focus on to answer this question. Months are stored in order as numbers within the dataset, but we have converted them to their names to make them clear in the visualization. To test this, we will be using Anova since it allows us to find differences between multiple groups. Specifically it will be one-way Anova since we have arrival delays, and we are comparing this across the different months. The months that were focused on were winter and summer with other months being combined together in other months.
+
+For initial EDA I found the data did not meet the assumptions of Anova which are the data follows normal distribution, it has constant variance, and independent observations. To make the data follow these assumptions, I filtered out NA values, kept only arrival delay greater than 0. A positive number means that the flight was late. Additionally, I did a log transformation. After this I made a boxplot of the data to see which months had higher arrival delays time. There were some outliers that can be seen in months_boxplot 1 so I decided to further clean the data by removing them as you can see in boxplot 2. From the plots we can see the June followed by July and then Winter had the highest arrival delays showing that higher arrival delays were in winter and summer.
+
+```{r, fig.width=9, fig.height=9, echo=FALSE}
+clean_f = na.omit(flights)
+
+f = clean_f %>%
+  mutate(month = case_when(
+    month == 1 ~ "January",
+    month == 6 ~ "June",
+    month == 7 ~ "July",
+    month == 8 ~ "August",
+    month == 11 ~ "November",
+    month == 12 ~ "December",
+    month == 2 | 3 | 4 | 5 | 9 | 10 ~ "Other Months",
+  ))
+
+f = f |>
+  filter(arr_delay > 0) |>
+  mutate(arr_delay = log(arr_delay)) 
+# log transform data 
+
+ggplot(data = f) +
+  geom_boxplot(mapping = aes(x = reorder(month, arr_delay, FUN = median), y = arr_delay)) +
+  xlab("Month") +
+  ylab("Arrival Delay Log Transformed") +
+  labs(title = "Boxplot1 of Arrival Delay By Month Initial") +
+  coord_cartesian(ylim = c(0, 10))
+```
+```{r, fig.width=9, fig.height=9, echo=FALSE}
+grouped = f |>
+  group_by(month) 
+  
+summary_grouped = grouped |>
+  summarize(med = median(arr_delay, na.rm = TRUE),
+            q1 = quantile(arr_delay, 0.25, na.rm = TRUE),
+            q3 = quantile(arr_delay, 0.75, na.rm = TRUE),
+            iqr = q3 - q1,
+            lf = q1 - 1.5 * iqr,
+            uf = q3 + 1.5 * iqr
+            )
+
+filter_outliers = f |>
+  left_join(summary_grouped, by = "month") |>
+  filter(!(arr_delay < lf | arr_delay > uf))
+
+ggplot(data = filter_outliers) +
+  geom_boxplot(mapping = aes(x = reorder(month, arr_delay, FUN = median), y = arr_delay)) +
+  xlab("Month") +
+  ylab("Arrival Delay Log Transformed") +
+  labs(title = "Boxplot2 of Arrival Delay By Month Fully Cleaned") +
+  coord_cartesian(ylim = c(0, 10))
+```
+
+Moving on from plotting, we will test our hypothesis using Anova.
+
+Null Hypothesis: Median arrival delay times are the same across all months.
+Alternative hypothesis: At least one different.
+
+To do this we need to make the assumption that our data follows a normal distribution. This can be proven through making a Q-Q plot for normality, and residual vs. fitted plot for constant variance. From the plots we see that normality is satisfied cause the residuals follow the Q-Q line. The data also follows constant variance in the residual vs fitted plot because there is no clear pattern. For independent observations we had to assume that the data has independent observations to continue with our test.
+
+From the Anova test we got a p-value = 2e^-16 which is less than alpha = 0.05 so there is a significant difference between months and their arrival delays.
+
+```{r, echo=FALSE, warning=FALSE}
+library(car)
+aov_data = filter_outliers |>
+  select(arr_delay, month)
+
+# HO: all median arrival delay times are the same
+# HA: atleast one is different 
+model = aov(arr_delay ~ month, data = aov_data)
+
+summary(model)
+
+par(mfrow = c(1,2))
+
+#residual vs fitted plot
+plot(model$fitted.values, model$residuals,
+     xlab = "Fitted Values", ylab = "Residuals",
+     main = "Residuals vs Fitted")
+abline(h = 0, col = "red")
+
+#normal qq plot
+qqnorm(model$residuals, main = "Normal Q-Q Plot")
+qqline(model$residuals, col = "red")
+```
+
+Anova doesn’t allow us to rank the months so we then perform a Tukey pairwise test. The set up and assumptions are similar to anova. Results June, July, and December had a positive difference between the other months when subtracting their median arrival delay times. This means that they had higher arrival delay times and these differences were significant because they lied within confidence intervals that contained only positive values and did not have zero.
+These months were in the summer and winter. Our results match our plot and prove the question.
+
+```{r, echo=FALSE}
+tukey_result = TukeyHSD(model)
+print(tukey_result)
+```
+
+# **Question 4**
+
+**How do the proportion of early, on time, or late flights vary by airline, airport, and weather conditions?**
+
+  To investigate how flight arrival timeliness varies based on airline, airport, and weather conditions, we began by joining the flights and weather datasets using shared keys such as origin, year, month, day, and hour. This merge allowed us to align each flight with its corresponding weather conditions at the time of departure. Next, we filtered out any rows where the arr_delay (arrival delay) variable was missing, in order to make sure that only flights with valid delay data were analyzed. To prepare for categorization, we created a new variable, timeliness_char, which grouped flights into "Early" (arr_delay < 0), "On Time" (0–15 minutes delay), and "Late" (arr_delay > 15). We then converted this into a factor variable called timeliness to ensure a specific order for plotting.
+
+  To visualize how timeliness differed by airline, airport, and weather, we generated several proportion-based bar plots using ggplot2. The first set of plots showed the relative distribution of flight punctuality across airlines and airports using stacked bar charts with position = "fill" to represent proportions. Next, we created visualizations to explore the effect of weather. For precipitation, we created a binary variable (rain_condition) indicating whether there was rainfall at the time of departure. For wind, we binned the wind_speed variable into categories ("Low", "Med", "High") using the cut() function. Faceted plots allowed us to examine how these weather effects varied across different airports.
+
+  After creating these visuals, we conducted statistical tests to assess whether there were significant associations between flight timeliness and the categorical variables. Using Chi-squared tests of independence, we evaluated relationships between timeliness and four variables: carrier, origin, rain_condition, and wind_bin. For each test, we also calculated Cramer’s V to assess the effect size, helping interpret the strength of association.
+
+  We followed up with ANOVA tests to determine whether the mean arrival delays differed significantly by each categorical factor. Specifically, we conducted one-way ANOVAs for carrier, origin, precipitation, and wind speed, computing eta-squared as a measure of effect size. We also tested the assumption of homogeneity of variance using Levene’s test for the carrier variable. The ANOVA results showed significant differences in mean delays across all groups, indicating that each factor influenced delay times.
+
+  To identify specific group differences, we performed post-hoc analyses using Tukey’s Honest Significant Difference (HSD) test. This helped pinpoint which airlines, airports, or wind categories had significantly different mean arrival delays. We supplemented this with compact letter displays to easily interpret groupings for carriers.
+
+  For a broader understanding, we computed summary statistics—mean, median, standard deviation—for arrival delays grouped by airline, airport, and weather condition. This provided a clearer picture of how delay patterns varied across factors, even beyond statistical significance.
+
+  Finally, we built a series of linear models to compare the different variable combinations. Starting with a null model, we incrementally added variables—carrier, origin, precipitation, and wind—and tested model improvements using nested ANOVA. We also reported R-squared and adjusted R-squared values for each model. These comparisons demonstrated that adding all variables increased the explanatory power. In conclusion, the analysis confirmed that airline and airport were the most influential predictors of flight timeliness, while weather conditions also played a statistically significant but smaller role.
+
+## **Supporting EDA**
+```{r, echo=FALSE}
+library(tidyverse)
+library(nycflights13)
+library(broom)
+#install.packages("car")
+#install.packages("effectsize")
+#install.packages("multcomp")
+library(multcomp)
+
+
+# joining flights and weather data
+joined_data <- inner_join(flights, weather,
+                          by = c("origin", "time_hour" = "time_hour", "year", "month", "day", "hour"))
+
+ # filtering out flights with missing arrival delay
+flights_weather <- filter(joined_data, !is.na(arr_delay))
+
+# creating the timeliness category variable
+flights_weather <- mutate(flights_weather,
+    timeliness_char = case_when(
+                            arr_delay < 0 ~ "Early",
+                            arr_delay >= 0 & arr_delay <= 15 ~ "On Time",
+                            arr_delay > 15 ~ "Late",
+                            TRUE ~ NA_character_
+    )
+                         )
+flights_weather <- mutate(flights_weather,
+      
+    # factoring the variable for ordered plotting
+   timeliness = factor(timeliness_char, levels = c("Early", "On Time", "Late"))
+                         )
+```
+
+```{r, echo=FALSE}
+# proportions by airline
+ggplot(data = flights_weather, aes(x = carrier, fill = timeliness)) +
+  geom_bar(position = "fill") + # creating stacked bars summing to 1
+  scale_y_continuous(labels = scales::percent) +
+  xlab("Airline") +
+  ylab("Proportion of Flights") +
+  labs(title = "Proportion of Early, On Time, and Late Flights by Airline", fill = "Timeliness") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r, echo=FALSE}
+# proportions by origin airport
+ggplot(data = flights_weather, aes(x = origin, fill = timeliness)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent) +
+  xlab("Origin Airport") +
+  ylab("Proportion of Flights") +
+  labs(title = "Proportion of Early, On Time, and Late Flights by Origin Airport", fill = "Timeliness")
+```
+
+```{r, echo=FALSE}
+# proportions by weather condition (precipitation)
+
+# creating a binary variable for rain
+flights_weather <- mutate(flights_weather,
+                          rain_condition = ifelse(precip > 0, "Precipitation", "No Precipitation")
+                         )
+
+# ggplot code with vertical x-axis labels
+ggplot(data = flights_weather, aes(x = rain_condition, fill = timeliness)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent) +
+  facet_wrap(~ origin) + # faceting by origin airport to see if effect differs
+  xlab("Precipitation Condition") +
+  ylab("Proportion of Flights") +
+  labs(title = "Flight Timeliness by Precipitation Condition and Origin Airport", fill = "Timeliness") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+```
+
+```{r, echo=FALSE}
+# proportions by Weather Condition (Wind Speed Binned)
+# creating bins for wind speed
+flights_weather <- mutate(flights_weather,
+                          wind_bin = cut(wind_speed,
+                                         breaks = c(0, 10, 20, Inf),
+                                         labels = c("Low (0-10)", "Med (10-20)", "High (>20)"),
+                                         right = FALSE)
+                         )
+
+# filtering out potential NA wind bins
+flights_weather_filtered_wind <- filter(flights_weather, !is.na(wind_bin))
+
+# ggplot code with vertical x-axis labels
+ggplot(data = flights_weather_filtered_wind, aes(x = wind_bin, fill = timeliness)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent) +
+  facet_wrap(~ origin) + # facet by origin airport
+  xlab("Wind Speed (mph)") +
+  ylab("Proportion of Flights") +
+  labs(title = "Flight Timeliness by Wind Speed and Origin Airport", fill = "Timeliness") +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+```
+
+```{r, echo=FALSE}
+# statistical analysis of flight timeliness factors
+# load required libraries
+library(tidyverse)
+library(nycflights13)
+library(broom)
+library(car)       # for Levene's test
+library(effectsize) # for effect size calculations
+library(multcomp)   # for Tukey HSD
+
+
+# DATA PREPARATION
+# join flights and weather data
+joined_data <- inner_join(flights, weather,
+                          by = c("origin", "time_hour" = "time_hour", 
+                                 "year", "month", "day", "hour"))
+
+# filter out flights with missing arrival delay
+flights_weather <- filter(joined_data, !is.na(arr_delay))
+
+# create timeliness categories
+flights_weather <- flights_weather %>%
+  mutate(
+    timeliness_char = case_when(
+      arr_delay < 0 ~ "Early",
+      arr_delay >= 0 & arr_delay <= 15 ~ "On Time",
+      arr_delay > 15 ~ "Late",
+      TRUE ~ NA_character_
+    ),
+    # factor the variable for ordered plotting
+    timeliness = factor(timeliness_char, levels = c("Early", "On Time", "Late")),
+    
+    # create weather condition variables
+    rain_condition = ifelse(precip > 0, "Precipitation", "No Precipitation"),
+    wind_bin = cut(wind_speed,
+                   breaks = c(0, 10, 20, Inf),
+                   labels = c("Low (0-10)", "Med (10-20)", "High (>20)"),
+                   right = FALSE)
+  )
+
+# remove rows with missing values for complete analysis
+flights_clean <- flights_weather %>%
+  filter(!is.na(timeliness), !is.na(carrier), !is.na(origin), 
+         !is.na(rain_condition), !is.na(wind_bin))
+
+print(paste("Final dataset size:", nrow(flights_clean), "flights"))
+
+
+# CHI-SQUARE TESTS OF INDEPENDENCE
+cat("\nCHI-SQUARE TESTS OF INDEPENDENCE\n")
+
+# 1. carrier vs timeliness
+cat("\n1. CARRIER vs TIMELINESS:\n")
+carrier_table <- table(flights_clean$carrier, flights_clean$timeliness)
+carrier_chi <- chisq.test(carrier_table)
+print(carrier_chi)
+
+# calculate Cramer's V for effect size
+carrier_cramers_v <- sqrt(carrier_chi$statistic / (sum(carrier_table) * (min(dim(carrier_table)) - 1)))
+cat("Cramer's V:", round(carrier_cramers_v, 4), "\n")
+
+# 2. origin airport vs timeliness
+cat("\n2. ORIGIN AIRPORT vs TIMELINESS:\n")
+airport_table <- table(flights_clean$origin, flights_clean$timeliness)
+airport_chi <- chisq.test(airport_table)
+print(airport_chi)
+
+airport_cramers_v <- sqrt(airport_chi$statistic / (sum(airport_table) * (min(dim(airport_table)) - 1)))
+cat("Cramer's V:", round(airport_cramers_v, 4), "\n")
+
+# 3. precipitation vs timeliness
+cat("\n3. PRECIPITATION vs TIMELINESS:\n")
+precip_table <- table(flights_clean$rain_condition, flights_clean$timeliness)
+precip_chi <- chisq.test(precip_table)
+print(precip_chi)
+
+precip_cramers_v <- sqrt(precip_chi$statistic / (sum(precip_table) * (min(dim(precip_table)) - 1)))
+cat("Cramer's V:", round(precip_cramers_v, 4), "\n")
+
+# 4. wind speed vs timeliness
+cat("\n4. WIND SPEED vs TIMELINESS:\n")
+wind_table <- table(flights_clean$wind_bin, flights_clean$timeliness)
+wind_chi <- chisq.test(wind_table)
+print(wind_chi)
+
+wind_cramers_v <- sqrt(wind_chi$statistic / (sum(wind_table) * (min(dim(wind_table)) - 1)))
+cat("Cramer's V:", round(wind_cramers_v, 4), "\n")
+
+# ANOVA TESTS
+cat("\n\nANOVA TESTS\n")
+
+# ensure 'carrier' is a factor for ANOVA and Tukey HSD
+flights_clean$carrier <- as.factor(flights_clean$carrier)
+
+# 1. carrier ANOVA
+cat("\n1. CARRIER ANOVA:\n")
+carrier_aov <- aov(arr_delay ~ carrier, data = flights_clean)
+carrier_summary <- summary(carrier_aov)
+print(carrier_summary)
+
+# calculate eta-squared (effect size)
+carrier_eta_sq <- carrier_summary[[1]][["Sum Sq"]][1] / sum(carrier_summary[[1]][["Sum Sq"]])
+cat("Eta-squared:", round(carrier_eta_sq, 4), "\n")
+
+# check assumptions
+cat("\nLevene's Test for Homogeneity of Variance:\n")
+carrier_levene <- leveneTest(arr_delay ~ carrier, data = flights_clean)
+print(carrier_levene)
+
+# 2. origin Airport ANOVA
+cat("\n2. ORIGIN AIRPORT ANOVA:\n")
+airport_aov <- aov(arr_delay ~ origin, data = flights_clean)
+airport_summary <- summary(airport_aov)
+print(airport_summary)
+
+airport_eta_sq <- airport_summary[[1]][["Sum Sq"]][1] / sum(airport_summary[[1]][["Sum Sq"]])
+cat("Eta-squared:", round(airport_eta_sq, 4), "\n")
+
+# 3. precipitation ANOVA
+cat("\n3. PRECIPITATION ANOVA:\n")
+precip_aov <- aov(arr_delay ~ rain_condition, data = flights_clean)
+precip_summary <- summary(precip_aov)
+print(precip_summary)
+
+precip_eta_sq <- precip_summary[[1]][["Sum Sq"]][1] / sum(precip_summary[[1]][["Sum Sq"]])
+cat("Eta-squared:", round(precip_eta_sq, 4), "\n")
+
+# 4. wind speed ANOVA
+cat("\n4. WIND SPEED ANOVA:\n")
+wind_aov <- aov(arr_delay ~ wind_bin, data = flights_clean)
+wind_summary <- summary(wind_aov)
+print(wind_summary)
+
+wind_eta_sq <- wind_summary[[1]][["Sum Sq"]][1] / sum(wind_summary[[1]][["Sum Sq"]])
+cat("Eta-squared:", round(wind_eta_sq, 4), "\n")
+
+
+# POST-HOC ANALYSES (TUKEY HSD)
+cat("\n\nPOST-HOC ANALYSES (TUKEY HSD)\n")
+
+# 1. carrier Tukey HSD
+cat("\n1. CARRIER TUKEY HSD (showing first 20 comparisons):\n")
+carrier_tukey <- TukeyHSD(carrier_aov)
+print(head(carrier_tukey$carrier, 20))
+
+# compact letter display for carriers
+cat("\nCarrier groupings (compact letter display):\n")
+carrier_groups <- multcomp::cld(multcomp::glht(carrier_aov, linfct = multcomp::mcp(carrier = "Tukey")))
+print(carrier_groups)
+
+# 2. airport Tukey HSD
+cat("\n2. AIRPORT TUKEY HSD:\n")
+airport_tukey <- TukeyHSD(airport_aov)
+print(airport_tukey)
+
+# 3. wind speed Tukey HSD
+cat("\n3. WIND SPEED TUKEY HSD:\n")
+wind_tukey <- TukeyHSD(wind_aov)
+print(wind_tukey)
+
+# SUMMARY STATISTICS
+cat("\n\n=== SUMMARY STATISTICS ===\n")
+
+# mean delays by carrier
+cat("\nMean arrival delays by carrier:\n")
+carrier_means <- flights_clean %>%
+  group_by(carrier) %>%
+  summarise(
+    n = n(),
+    mean_delay = mean(arr_delay, na.rm = TRUE),
+    median_delay = median(arr_delay, na.rm = TRUE),
+    sd_delay = sd(arr_delay, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(mean_delay))
+print(carrier_means)
+
+# mean delays by airport
+cat("\nMean arrival delays by airport:\n")
+airport_means <- flights_clean %>%
+  group_by(origin) %>%
+  summarise(
+    n = n(),
+    mean_delay = mean(arr_delay, na.rm = TRUE),
+    median_delay = median(arr_delay, na.rm = TRUE),
+    sd_delay = sd(arr_delay, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(mean_delay))
+print(airport_means)
+
+# weather condition effects
+cat("\nMean delays by weather conditions:\n")
+weather_summary <- flights_clean %>%
+  group_by(rain_condition, wind_bin) %>%
+  summarise(
+    n = n(),
+    mean_delay = mean(arr_delay, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  arrange(desc(mean_delay))
+print(weather_summary)
+
+
+# COMPREHENSIVE MODEL COMPARISON
+cat("\n\nMODEL COMPARISON\n")
+
+# fit models with increasing complexity
+model1 <- lm(arr_delay ~ 1, data = flights_clean)  # intercept only
+model2 <- lm(arr_delay ~ carrier, data = flights_clean)
+model3 <- lm(arr_delay ~ carrier + origin, data = flights_clean)
+model4 <- lm(arr_delay ~ carrier + origin + rain_condition, data = flights_clean)
+model5 <- lm(arr_delay ~ carrier + origin + rain_condition + wind_bin, data = flights_clean)
+model6 <- lm(arr_delay ~ carrier * origin + rain_condition + wind_bin, data = flights_clean)
+
+# compare models using ANOVA
+cat("\nModel comparison (nested F-tests):\n")
+model_comparison <- anova(model1, model2, model3, model4, model5, model6)
+print(model_comparison)
+
+# r-squared values
+models <- list(model1, model2, model3, model4, model5, model6)
+r_squared <- sapply(models, function(x) summary(x)$r.squared)
+adj_r_squared <- sapply(models, function(x) summary(x)$adj.r.squared)
+
+cat("\nR-squared comparison:\n")
+comparison_df <- data.frame(
+  Model = paste("Model", 1:6),
+  Variables = c("Intercept only", "Carrier", "Carrier + Origin", 
+                "Carrier + Origin + Precipitation", 
+                "Carrier + Origin + Precipitation + Wind",
+                "Carrier * Origin + Precipitation + Wind"),
+  R_squared = round(r_squared, 4),
+  Adj_R_squared = round(adj_r_squared, 4)
+)
+print(comparison_df)
+
+
+# EFFECT SIZE INTERPRETATIONS
+cat("\n\nEFFECT SIZE INTERPRETATIONS\n")
+cat("Cramer's V interpretation: < 0.1 (small), 0.1-0.3 (medium), > 0.3 (large)\n")
+cat("Eta-squared interpretation: < 0.01 (small), 0.01-0.06 (medium), > 0.14 (large)\n")
+cat("\nAll tests show statistical significance at p < 0.001 level\n")
+cat("Carrier shows the strongest effect, followed by origin airport\n")
+cat("Weather conditions show smaller but significant effects\n")
+cat("Recommendation: Include all variables in predictive models\n")
+
+```
+
+
+
+# **Question 5**
+
+**Do certain aircraft models have significantly better on-time performance?**
+
+To investigate whether certain aircraft models have significantly better on-time performance, I merged the flights and planes datasets using the tailnum variable. This allowed me to bring in aircraft model and manufacturer information for each flight. I cleaned the data by removing records with missing arrival delay or model information to ensure a complete and accurate analysis.
+
+For exploratory data analysis (EDA), I created a bar plot displaying the average arrival delay by aircraft model, using coord_flip() to make model names easier to read horizontally. The plot revealed that some aircraft models consistently arrived earlier than scheduled, with the Boeing 737-890 performing best at approximately -12.5 minutes average delay. Other top-performing models included the 737-990ER and PA-32R-300.
+
+## **Supporting EDA**
+```{r, echo=FALSE}
+
+# Calculate the average arrival delay for each aircraft model
+avg_delay <- flights_cleaned %>%
+  group_by(model) %>%
+  summarize(avg_delay = mean(arr_delay, na.rm = TRUE),
+            flight_count = n()) %>%
+  filter(flight_count > 30) #grab at least 30 flights
+
+# Select the top 15 aircraft models with the lowest (best) average arrival delay
+best_perf <- avg_delay %>%
+  arrange(avg_delay) %>%
+  slice(1:15)
+
+#Historgram Plot
+ggplot(best_perf, aes(x = reorder(model, avg_delay), y = avg_delay)) +
+  geom_col(fill = "lightblue") +
+  coord_flip() +
+  labs(title = "Top 15 aircraft models with best on time performance",
+       x = "Aircraft model",
+       y = "Average arrival delay (minutes)") +
+  theme_minimal()
+
+```
+```{r, echo=FALSE}
+# Filtered the data to remove rows with missing arrival delays or aircraft models
+flights_cleaned <- flights_planes %>%
+  filter(!is.na(arr_delay), !is.na(model))
+
+# Fit a one-way ANOVA model to test if aircraft model significantly affects arrival delays
+anova_model <- aov(arr_delay ~ model, data = flights_cleaned)
+# Display the ANOVA summary to see the results
+summary(anova_model)
+
+```
+ANOVA Test
+To formally assess whether arrival delays differ significantly between aircraft models, we conducted a one-way ANOVA test. The results were as follows:
+- F-statistic = 37.55
+- p-value < 2e-16
+This highly significant p-value indicates that there are indeed statistically significant differences in mean arrival delays among different aircraft models.
+
+```{r, echo=FALSE}
+# Perform Kruskal-Wallis test to assess whether the median arrival delays differ significantly across aircraft models
+kruskal_test <- kruskal.test(arr_delay ~ model, data = flights_cleaned)
+print(kruskal_test)
+```
+
+Kruskal-Wallis Test
+To validate the ANOVA findings and ensure robustness, we also performed a Kruskal-Wallis test—a non-parametric alternative to ANOVA that does not assume normality. The results were:
+- Chi-squared statistic = 7974.7
+- p-value < 2.2e-16
+Again, the extremely low p-value confirms that arrival delays differ significantly among aircraft models, consistent with the ANOVA result.
+
+Both statistical tests strongly support the conclusion that aircraft model is significantly associated with arrival delays. This means that certain aircraft models consistently perform better (or worse) in terms of on-time arrival.
+Implications:
+
+1. Airlines could potentially use this insight to optimize fleet deployment and improve scheduling reliability.
+2. Passengers might benefit from understanding that some aircraft types are historically more punctual.
+
+Overall, the significant results from both tests provide robust evidence that aircraft model has a meaningful impact on on-time performance, answering our research question affirmatively.
+
+# **Question 6**
+
+**Do older planes have more delays?**
+
+For this question I will be analyzing arrival delay specifically. Anything considered old are planes manufactured before the year 2000. I need to use both the flights and plane data set so I have to merge them together. I need to make sure I get rid of any outliers or NA values that could potentially mess with the data. I filter the data so it doesn't show values above or below the interquartile range. I created a box plot to show the data but to be statstically sure I performed a linear regression model to show the results. Before creating the model I needed to make sure it passes the normality assumption. I performed a log transformation on the data then plot a qqline to see if it passes. After that I created the model
+
+## **Supporting EDA**
+```{r, echo=FALSE}
+flights_and_planes <- merge(flights, planes, by = "tailnum", all.x = TRUE)
+
+filtered_data <- flights_and_planes %>%
+  filter(!is.na(arr_delay) & !is.na(year.y)) %>%
+  mutate(plane_type = ifelse(year.y < 2000, "Old", "New")) %>%
+  group_by(plane_type) %>%
+  mutate(
+    Q1 = quantile(arr_delay, 0.25),
+    Q3 = quantile(arr_delay, 0.75),
+    IQR = Q3 - Q1
+  ) %>%
+  filter(arr_delay >= (Q1 - 1.5 * IQR) & arr_delay <= (Q3 + 1.5 * IQR))
+filtered_data$plane_type <- factor(filtered_data$plane_type)
+
+ggplot(filtered_data %>%
+         filter(!is.na(arr_delay) & !is.na(year.y)) %>%
+         mutate(plane_type = ifelse(year.y < 2000, "Old", "New")),
+       aes(x = plane_type, y = arr_delay)) +
+  geom_boxplot(fill = "blue") +
+  xlab("plane age") +
+  ylab("Arrival delay (minute)") +
+  labs(title = "Old vs new plane delays")
+```
+
+As you can see from the plots, the new plot is slightly bigger than the old one. This indicates that actually newer planes experience more delays than older ones.
+
+Now I create the linear regression model
+```{r}
+filtered_data <- flights_and_planes %>%
+  filter(!is.na(arr_delay) & arr_delay >= 0 & !is.na(year.y)) %>%
+  mutate(log_arr_delay = log1p(arr_delay))
+
+model <- lm(log_arr_delay ~ year.y, data = filtered_data)
+summary(model)
+
+res <- residuals(model)
+qqnorm(res)
+qqline(res, col = "red")
+```
+From the model I get a p value of 3.543e-07. The p value is small which proves it is statstically signficant and the fact that it is positive shows that the newer the plane is the more likely it tends to get delays.
+
+# **Model**
+
+```{r model_code, echo=FALSE, results='hide'}
+# include all code for the final model
+flights_weather <- inner_join(flights, weather, by = c("origin", "time_hour" = "time_hour", "year", "month", "day", "hour"))
+
+flights_weather = flights_weather |>
+  filter(!is.na(tailnum))
+
+flights_weather_planes <- left_join(flights_weather, planes, by = "tailnum")
+
+
+cleaned_flights_weather_planes = flights_weather_planes |> 
+  filter(!is.na(arr_delay)) 
+
+cleaned_flights_weather_planes
+
+cleaned_flights_weather_planes = cleaned_flights_weather_planes |>
+  filter(!is.na(model), !is.na(manufacturer), !is.na(arr_delay), !is.na(dep_delay), !is.na(carrier), !is.na(precip), !is.na(month), !is.na(origin), !is.na(year.y), !is.na(wind_speed), !is.na(visib), !is.na(distance), !is.na(dest), !is.na(dep_time))
+
+f = cleaned_flights_weather_planes %>%
+  mutate(month = case_when(
+    month == 1 ~ "January",
+    month == 6 ~ "June",
+    month == 7 ~ "July",
+    month == 8 ~ "August",
+    month == 11 ~ "November",
+    month == 12 ~ "December",
+    month == 2 | 3 | 4 | 5 | 9 | 10 ~ "Other Months",
+  ))
+
+f = f |>
+  mutate(rain_condition = ifelse(precip > 0, "Precipitation", "No Precipitation"))
+
+f = f |> 
+  mutate(plane_condition = ifelse(year.y < 2000, "Old", "New"))
+
+df = f |>
+  dplyr::select(carrier, manufacturer, month, origin, rain_condition, plane_condition, model, wind_speed, visib, distance, dest, dep_delay, dep_time, arr_delay) |>
+  mutate(
+    manufacturer = case_when(
+      manufacturer == "MCDONNELL DOUGLAS AIRCRAFT CO" | manufacturer == "MCDONNELL DOUGLAS CORPORATION" | manufacturer == "DOUGLAS" ~ "MCDONNELL DOUGLAS",
+      manufacturer == "AIRBUS INDUSTRIE" ~ "AIRBUS",
+      manufacturer == "CANADAIR LTD" ~ "CANADAIR",
+      TRUE ~ manufacturer
+    )
+  )
+
+df = df |>
+  dplyr::filter(model %in% c(
+  "EMB-145XR", "737-7BD", "737-76Q", "EMB-145", "767-322", "EMB-145LR", 
+  "717-200", "737-76N", "MD-90-30", "A109E", "737-890", "737-990ER", 
+  "PA-32R-300", "A330-243", "757-231", "757-26D", "757-2Q8", "OTTER DHC-3",
+  "FALCON-XP", "PA-31-350", "210-5(205)", "PA-28-180", "737-4B7", "A319-132",
+  "737-832", "DC-9-82(MD-82)", "767-223", "FALCON XP", "206B", "DC-9-83(MD-83)",
+  "A319-114", "737-924ER", "737-732", "KITFOX IV", "767-332", "737-924",
+  "757-224", "737-724", "DC-9-51", "737-705", "A320-214", "A321-211",
+  "A321-231", "737-8H4", "A320-212", "757-232", "172N", "737-824", "737-5H4",
+  "A319-131", "A320-211", "A319-112", "421C", "MD-88", "757-222", "767-424ER",
+  "G1159B", "550", "757-223", "737-7BX", "757-33N", "A320-232", "767-3P6",
+  "ERJ 190-100 IGW", "CL-600-2D24", "CF-5D", "SR22", "R66", "CL-600-2C10",
+  "767-323", "737-3H4", "CL-600-2B19", "737-7H4", "757-251", "172M",
+  "ZODIAC 601HDS", "VANS AIRCRAFT RV6", "757-324", "A185F", "150", "A319-115"
+))
+
+df = df |> 
+  mutate(
+    carrier = as.factor(carrier),
+    manufacturer = as.factor(manufacturer),
+    month = as.factor(month),
+    rain_condition = as.factor(rain_condition),
+    plane_condition = as.factor(plane_condition),
+    origin = as.factor(origin),
+    model = as.factor(model),
+    dest = as.factor(dest)
+    )
+```
+
+```{r forward_selection, echo=TRUE}
+# print out model summary
+# here we do forward selection to find the top 3 predictors of our model 
+null_model = lm(arr_delay ~ 1, df)
+
+smallest_model1 = lm(arr_delay ~ carrier, df)
+smallest_rss1 = sum(residuals(smallest_model1)^2)
+smallest_name1 = c(names(df)[1])
+
+for (i in 1:13) {
+  formula = as.formula(paste("arr_delay ~", names(df)[i]))
+  model = lm(formula, df) 
+  rss = sum(residuals(model)^2)
+  
+  if (rss < smallest_rss1) {
+    smallest_model1 = model
+    smallest_rss1 = rss
+    smallest_name1 = names(df)[i]
+  }
+}
+
+smallest_model2 = Inf 
+smallest_rss2 = Inf 
+
+for (i in 1:13) {
+  if (smallest_name1 != names(df)[i]) {
+    top2 = c(smallest_name1, names(df)[i])
+    formula = as.formula(paste("arr_delay ~", paste(top2, collapse = "+")))
+    model = lm(formula, df) 
+    rss = sum(residuals(model)^2)
+    
+    if (rss < smallest_rss2) {
+      smallest_model2 = model
+      smallest_rss2 = rss
+      smallest_name2 = top2
+    }
+  }
+}
+
+smallest_model3 = Inf 
+smallest_rss3 = Inf
+
+for (i in 1:13) {
+  if (!(names(df)[i] %in% smallest_name2)) {
+    top3 = c(smallest_name2, names(df)[i])
+    formula = as.formula(paste("arr_delay ~", paste(top3, collapse = "+")))
+    model = lm(formula, df) 
+    rss = sum(residuals(model)^2)
+    
+    if (rss < smallest_rss3) {
+      smallest_model3 = model
+      smallest_rss3 = rss
+      smallest_name3 = top3
+    }
+  }
+}
+```
+
+```{r model_summary, echo=FALSE, results='hide'}
+lm.full = lm(arr_delay ~ ., df)
+summary(lm.full)
+
+lm.fwd3 = smallest_model3
+summary(lm.fwd3)
+```
+
+```{r, echo=TRUE}
+## using validation set we test the validity of our model
+calculateMSE <- function(y, yhat) {
+  sse = 0
+  for(i in 1:length(y)) {
+    sse = (y[i] - yhat[i])^2 + sse
+  }
+  mse = sse / length(y)
+  return(mse)
+}
+
+RSS = function(y, yhat) {
+  rss = 0
+  for (i in 1:length(y)) {
+    rss = (y[i]-yhat[i])^2 + rss
+  }
+  return(rss)
+}
+
+TSS = function(y) {
+  tss = 0
+  for (i in 1:length(y)) {
+    tss = (y[i]-mean(y))^2 + tss
+  }
+  return(tss)
+}
+
+R2 = function(tss, rss) {
+  r2 = (tss - rss) / tss
+  return(r2)
+}
+
+calculateR2adj <- function(y, yhat, p) {
+  rss = RSS(y, yhat)
+  tss = TSS(y)
+  r2 = R2(tss, rss)
+  
+  calcr2adj = 1 - (((length(y)-1) * (1-r2)) / (length(y) - p - 1))
+  
+  return(calcr2adj)
+}
+
+# split the data 50/50 into training set and test set
+set.seed(167) # set the seed so the analysis is reproducible
+train.idx <- sample(272037, 136018) # random sample the training data index
+#train.idx <- sample(272553, 218043)
+train <- df[train.idx, ] # training set
+test <- df[-train.idx, ] # validation/test set
+p_full <- length(coef(lm.full)) - 1
+p_fwd <- length(coef(lm.fwd3)) - 1
+
+lm.full.train = lm(arr_delay ~ ., train)
+lm.fwd3.train = lm(arr_delay ~ dep_delay + model + visib, train)
+
+yfull = predict(lm.full.train, newdata = test)
+yfwd3 = predict(lm.fwd3.train, newdata = test)
+
+print("full result test")
+calculateMSE(test$arr_delay, yfull)
+calculateR2adj(test$arr_delay, yfull, p_full)
+
+print("fwd result test")
+calculateMSE(test$arr_delay, yfwd3)
+calculateR2adj(test$arr_delay, yfwd3, p_fwd)
+
+yfull = predict(lm.full.train, newdata = train)
+yfwd3 = predict(lm.fwd3.train, newdata = train)
+
+print("full result train")
+calculateMSE(train$arr_delay, yfull)
+calculateR2adj(train$arr_delay, yfull, p_full)
+
+print("fwd result train")
+calculateMSE(train$arr_delay, yfwd3)
+calculateR2adj(train$arr_delay, yfwd3, p_fwd)
+```
+
+To relate all of our findings from our sub questions to our main question we created a final model. We chose to use multiple-linear regression. This is because we have multiple predictors and our main interest is if these predictors help to explain arrival delay. Predictors were categorical and numerical where our numerical data was linearly correlated to arrival delays and R allows us to use the categorical data by one hot encoding them.
+
+The top three predictors of our forward selection model were: `visib`, `dep_delay`, and `model` variables. 
+
+Originally we tried implementing a multiple-linear regression model using all the variables we investigated. However, we found that our variables alone were not enough to make accurate predictions. Therefore, we decided to implement a custom model using forward selection. We then compared this version to a model that used all possible predictors. Checking the validity of both models using validation sets. We randomly sampled 50% train data to train our model and randomly sampled 50% test data to test our model. We found the test metrics for the forward selection model to be MSE = 305.0261 and Adjusted $R^2 = 0.8466$. These metrics ended up being almost identical to the full model where the metrics came out to be MSE = 295.9514 and Adjusted $R^2 = 0.8510$ showing that our model is performing just as well as the full model while removing tons of unnecessary information/variables. The plots below show how the variables we didn't account for relate to the response.
+
+## **Supporting EDA**
+
+```{r model_predictor1, echo=FALSE}
+dep_arr_plot <- ggplot(df, aes(x = dep_delay, y = arr_delay)) +
+  geom_point() +
+  geom_smooth() +
+  labs(title = "Arrival Delay vs. Departure Delay",
+       x = "Departure Delay", y = "Arrival Delay") +
+  coord_cartesian(xlim = c(min(df$dep_delay), 750),
+                  ylim = c(min(df$arr_delay), 1000))
+
+dep_arr_plot
+```
+
+```{r model_predictor2, echo=FALSE}
+visib_arr_plot <- ggplot(df, aes(x = visib, y = arr_delay)) +
+  geom_point() +
+  labs(title = "Arrival Delay vs. Visibility",
+       x = "Visibility", y = "Arrival Delay")
+
+visib_arr_plot
+```
+
+The above plots show that these two variables share a very strong linear relationship with arrival delay. Specifically for the `dep_delay` variable it checks out that such a relationship would be present because if a flight leaves late, then the chances of it arriving late should be high. Our analysis shows that the variables we originally thought would have an impact such as weather conditions, plane manufacturer, airline, etc. are not as influential as we thought. We believe this is the case because society has been flying for years now and plane technology has improved so well that modern planes are able to withstand weather conditions and various other factors with ease. Using this same logic we believe that visibility, however, is still very impactful because there are some factors plane engineers can not control. Engineers can improve turbines, the materials used for planes, the architecture, and other aspects of a plane but they can't control the weather itself. So if a pilot can't see then it is almost guaranteed the trip will be delayed. Another key not is that the model variable was present in the final model which aligns with out analysis from question 5. Pairing this analysis with the previous statement implies that certain models may lead to longer delays because these models are older and were made when technology was not as developed.
+
+## **Results**
+
+The results from our final model showed that our simpler model is still very effective. We were able to eliminate unnecessary variables while maintaining great performance.
+
+# **Conclusion**
+
+We found it very interesting that only one of the variables we investigated appeared in the three final predictors.
+
+
+# **Contributions**
+- Question 1: Michael Camacho
+- Question 2: Christine Kim
+- Question 3: Kenny Ea
+- Question 4: Tianna Huang
+- Question 5: Skyles Kauv
+- Question 6: Aaron Hernandez
+
+
+# **References**
